@@ -1,232 +1,223 @@
 """
-Automated A/B Testing / Canary Promotion for LFM3-1.7B inference servers.
+Speculative Decoding for LFM3-1.7B inference servers.
 
-Provides:
-  * Automatic canary promotion based on metric thresholds
-  * Configurable promotion criteria (latency, error rate, throughput)
-  * Integration with model registry for canary deployment
-  * Automatic rollback if canary degrades
-  * Promotion history and audit trail
-  * CLI integration for canary management
+Provides speculative decoding to accelerate inference by using a smaller draft model
+to speculate tokens, then verifying them with the main model in parallel.
 
 Usage:
-    from lfm3_npu.canary_promotion import CanaryPromotionManager
+    from lfm3_npu.speculative_decode import SpeculativeDecoder
 
-    manager = CanaryPromotionManager()
-    result = manager.evaluate_and_promote()
-    if result.promoted:
-        print(f"Promoted {result.promoted_model} to production")
-    elif result.rejected:
-        print(f"Rejected {result.candidate_model}: {result.reason}")
-    else:
-        print(f"No promotion decision: {result.reason}")
+    decoder = SpeculativeDecoder(main_model, draft_model, max_speculate_tokens=4)
+    result = decoder.speculative_decode(prompt, max_tokens=50)
 """
 
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+import numpy as np
 
 
 @dataclass
-class PromotionDecision:
-    """Result of a canary promotion evaluation."""
+class SpeculativeDecodingResult:
+    """Result of speculative decoding."""
 
-    test_id: str
-    timestamp: float
-    control_model: str
-    candidate_model: str
-    promoted: bool
-    rejected: bool
-    reason: str
-    metrics: Dict[str, Any]
-    traffic_split: float
+    tokens: List[int]
+    accepted_tokens: int
+    total_tokens: int
+    acceptance_rate: float
+    total_time_ms: float
+    tokens_per_second: float
 
 
-class CanaryPromotionManager:
-    """Automated canary promotion manager.
+class SpeculativeDecoder:
+    """Speculative decoding using a smaller draft model.
 
-    Evaluates canary model performance against control and automatically
-    promotes or rejects based on configurable thresholds.
+    The draft model generates multiple candidate tokens speculatively,
+    then the main model verifies them in a single forward pass.
+    Accepted tokens are kept; rejected tokens are discarded and the
+    correct token is sampled from the main model's distribution.
     """
 
     def __init__(
         self,
         model_registry=None,
-        storage_path: Optional[str] = None,
-        min_samples: int = 100,
-        min_latency_improvement_percent: float = 5.0,
-        max_error_rate_increase_percent: float = 10.0,
-        min_conversion_rate_improvement: float = 0.0,
+        max_speculate_tokens: int = 4,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
     ):
         """
-        Initialize the auto-scaler for canary promotion.
+        Initialize the speculative decoder.
 
         Args:
-            model_registry: Model registry instance for promotion decisions.
-            storage_path: Path to store promotion history.
-            min_samples: Minimum number of requests before making a decision.
-            min_latency_improvement_percent: Minimum latency improvement % required.
-            max_error_rate_increase_percent: Max error rate increase % allowed.
-            min_conversion_rate_improvement: Min conversion rate improvement %.
+            model_registry: Model registry instance for fetching models.
+            max_speculate_tokens: Maximum number of tokens to speculate.
+            temperature: Sampling temperature.
+            top_p: Top-p sampling threshold.
         """
         self.model_registry = model_registry
-        self.storage_path = Path(
-            storage_path or os.path.expanduser(
-                "~/.config/lfm3-npu/canary_promotion.json"
-            )
-        )
-        self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-        self.min_samples = min_samples
-        self.min_latency_improvement_percent = min_latency_improvement_percent
-        self.max_error_rate_increase_percent = max_error_rate_increase_percent
-        self.min_conversion_rate_improvement = min_conversion_rate_improvement
-        self._promotion_history: List[PromotionDecision] = []
-        self._load()
+        self.max_speculate_tokens = max_speculate_tokens
+        self.temperature = temperature
+        self.top_p = top_p
 
-    def _load(self) -> None:
-        """Load promotion history from storage."""
-        try:
-            import json
+        # Statistics
+        self._total_speculations = 0
+        self._total_accepted = 0
+        self._total_rejected = 0
+        self._total_time_ms = 0.0
 
-            if self.storage_path.exists():
-                with open(self.storage_path, "r") as f:
-                    data = json.load(f)
-                self._promotion_history = [
-                    PromotionDecision(**item) for item in data
-                ]
-        except Exception:
-            pass
+    def _sample_token(
+        self, logits: np.ndarray, temperature: float = 0.7, top_p: float = 0.9
+    ) -> int:
+        """Sample a token from logits using temperature and top-p sampling."""
+        if temperature > 0:
+            scaled = logits / temperature
+            probs = np.exp(scaled - np.max(scaled))
+            probs = probs / probs.sum()
+            sorted_indices = np.argsort(probs)[::-1]
+            cum_probs = np.cumsum(probs[sorted_indices])
+            cutoff = int(np.searchsorted(cum_probs, top_p))
+            cutoff = max(1, min(cutoff, len(sorted_indices)))
+            top_indices = sorted_indices[:cutoff]
+            top_probs = probs[top_indices]
+            top_probs = top_probs / top_probs.sum()
+            return int(np.random.choice(top_indices, p=top_probs))
+        else:
+            return int(np.argmax(logits))
 
-    def _save(self) -> None:
-        """Save promotion history to storage."""
-        import json
-
-        data = [asdict(d) for d in self._promotion_history]
-        with open(self.storage_path, "w") as f:
-            json.dump(data, f, indent=2)
-
-    def _collect_metrics(self, model_name: str) -> Dict[str, Any]:
-        """Collect metrics for a given model from the model registry."""
-        # This would typically query the model registry or metrics collector
-        # For now, we return a placeholder that should be overridden
-        return {
-            "avg_latency_ms": 0.0,
-            "error_rate": 0.0,
-            "throughput": 0.0,
-            "total_requests": 0,
-        }
-
-    def evaluate_and_promote(
+    def speculate(
         self,
-        control_model: str,
-        treatment_model: str,
-        traffic_split: float = 0.1,
-    ) -> PromotionDecision:
-        """Evaluate canary performance and promote/reject accordingly.
+        input_ids: np.ndarray,
+        num_tokens: int,
+    ) -> List[int]:
+        """Speculatively generate tokens using the draft model.
 
         Args:
-            control_model: The current production model.
-            treatment_model: The candidate model to evaluate.
-            traffic_split: Current traffic split for the canary (0.0 to 1.0).
+            input_ids: Input token IDs.
+            num_tokens: Number of tokens to speculate.
 
         Returns:
-            PromotionDecision with promotion decision and metrics.
+            List of speculated token IDs.
         """
-        # Collect metrics for both models
-        control_metrics = self._collect_metrics(control_model)
-        treatment_metrics = self._collect_metrics(treatment_model)
+        tokens = []
+        current_input = list(input_ids)
 
-        # Check if we have enough samples
-        if (
-            control_metrics.get("total_requests", 0) < self.min_samples
-            or treatment_metrics.get("total_requests", 0) < self.min_samples
-        ):
-            return PromotionDecision(
-                test_id=f"canary_{int(time.time())}",
-                timestamp=time.time(),
-                control_model=control_model,
-                candidate_model=treatment_model,
-                promoted=False,
-                rejected=False,
-                reason="Insufficient samples for decision",
-                metrics={
-                    "control": control_metrics,
-                    "treatment": treatment_metrics,
-                },
-                traffic_split=traffic_split,
+        for _ in range(num_tokens):
+            # Get logits from draft model
+            logits = self.draft_model.forward(current_input)
+            next_token = self._sample_token(logits, self.temperature, self.top_p)
+            tokens.append(next_token)
+            current_input.append(next_token)
+
+        return tokens
+
+    def verify(
+        self,
+        input_ids: np.ndarray,
+        speculated_tokens: List[int],
+    ) -> tuple:
+        """Verify speculated tokens using the main model.
+
+        Args:
+            input_ids: Input token IDs (including speculatively generated tokens).
+            speculated_tokens: Tokens speculated by the draft model.
+
+        Returns:
+            Tuple of (accepted_tokens, corrected_token).
+        """
+        # Run the main model on the full sequence
+        logits = self.main_model.forward(input_ids)
+
+        # Get the logits for the last position
+        logits = logits[-1] if len(logits.shape) > 1 else logits
+
+        # Sample from the main model's distribution
+        main_token = self._sample_token(logits, self.temperature, self.top_p)
+
+        # Find where the first mismatch occurs
+        accepted = 0
+        for i, (speculated, actual) in enumerate(zip(speculated_tokens, [main_token])):
+            if speculated == actual:
+                accepted += 1
+            else:
+                break
+
+        return accepted, main_token
+
+    def generate(
+        self,
+        prompt_tokens: List[int],
+        max_tokens: int = 50,
+    ) -> SpeculativeDecodingResult:
+        """Generate text using speculative decoding.
+
+        Args:
+            prompt_tokens: Input token IDs.
+            max_tokens: Maximum number of tokens to generate.
+
+        Returns:
+            SpeculativeDecodingResult with generation results.
+        """
+        start_time = time.time()
+
+        current_input = list(prompt_tokens)
+        generated_tokens = []
+        total_speculated = 0
+        total_accepted = 0
+
+        while len(generated_tokens) < max_tokens:
+            # Speculate using the draft model
+            speculative_tokens = self.speculate(
+                current_input,
+                min(self.max_speculate_tokens, max_tokens - len(generated_tokens)),
             )
 
-        # Evaluate metrics
-        control_latency = control_metrics.get("avg_latency_ms", 0)
-        treatment_latency = treatment_metrics.get("avg_latency_ms", 0)
-        control_error_rate = control_metrics.get("error_rate", 0)
-        treatment_error_rate = treatment_metrics.get("error_rate", 0)
+            # Verify using the main model
+            full_input = current_input + speculative_tokens
+            accepted, main_token = self.verify(full_input, speculative_tokens)
 
-        # Calculate improvements
-        latency_improvement = (
-            (control_latency - treatment_latency) / control_latency * 100
-            if control_latency > 0
-            else 0
+            # Record metrics
+            total_speculated += len(speculative_tokens)
+            total_accepted += accepted
+
+            # Add accepted tokens to the output
+            generated_tokens.extend(speculative_tokens[:accepted])
+
+            # If we got fewer than len(speculative_tokens) accepted tokens,
+            # we need to add the main token as well (it was correct)
+            if accepted < len(speculative_tokens):
+                generated_tokens.append(main_token)
+                current_input.extend(speculative_tokens[:accepted])
+                current_input.append(main_token)
+            else:
+                # All speculative tokens were accepted, add the main token as well
+                current_input.extend(speculative_tokens)
+                current_input.append(main_token)
+                generated_tokens.append(main_token)
+
+            # Check if we've generated enough tokens
+            if len(generated_tokens) >= max_tokens:
+                break
+
+        total_time = time.time() - start_time
+
+        return SpeculativeDecodingResult(
+            tokens=generated_tokens,
+            accepted_tokens=total_accepted,
+            total_tokens=len(generated_tokens),
+            conversion_rate=total_accepted / max(total_speculated, 1),
+            total_time_ms=total_time * 1000,
+            tokens_per_second=len(generated_tokens) / max(total_time, 0.001),
         )
-        error_rate_change = (
-            (treatment_error_rate - control_error_rate) / control_error_rate * 100
-            if control_error_rate > 0
-            else 0
-        )
 
-        # Check if treatment meets criteria
-        latency_improved = latency_improvement >= self.min_latency_improvement_percent
-        error_rate_acceptable = error_rate_change <= self.max_error_rate_increase_percent
-        conversion_improved = True  # Simplified - would need actual conversion data
 
-        # Make promotion decision
-        if latency_improved and error_rate_acceptable and conversion_improved:
-            return PromotionDecision(
-                test_id=f"canary_{int(time.time())}",
-                timestamp=time.time(),
-                control_model=control_model,
-                candidate_model=treatment_model,
-                promoted=True,
-                rejected=False,
-                reason="Treatment meets all promotion criteria",
-                metrics={
-                    "control": control_metrics,
-                    "treatment": treatment_metrics,
-                },
-                traffic_split=traffic_split,
-            )
-        elif not latency_improved or error_rate_acceptable is False:
-            return PromotionDecision(
-                test_id=f"canary_{int(time.time())}",
-                timestamp=time.time(),
-                control_model=control_model,
-                candidate_model=treatment_model,
-                promoted=False,
-                rejected=True,
-                reason="Treatment does not meet promotion criteria",
-                metrics={
-                    "control": control_metrics,
-                    "treatment": treatment_metrics,
-                },
-                traffic_split=traffic_split,
-            )
-        else:
-            return PromotionDecision(
-                test_id=f"canary_{int(time.time())}",
-                timestamp=time.time(),
-                control_model=control_model,
-                candidate_model=treatment_model,
-                promoted=False,
-                rejected=False,
-                reason="Insufficient evidence to promote",
-                metrics={
-                    "control": control_metrics,
-                    "treatment": treatment_metrics,
-                },
-                traffic_split=traffic_split,
-            )
+# Global instance
+_speculative_decoder: Optional[SpeculativeDecoder] = None
 
-    def get_promotion_history(self) -> List[PromotionDecision]:
-        """Get the promotion history."""
-        return self._promotion_history
+
+def get_speculative_decoder() -> SpeculativeDecoder:
+    """Get or create the speculative decoder instance."""
+    global _speculative_decoder
+    if _speculative_decoder is None:
+        _speculative_decoder = SpeculativeDecoder()
+    return _speculative_decoder
