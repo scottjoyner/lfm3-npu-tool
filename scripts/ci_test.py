@@ -48,7 +48,7 @@ def fetch_json(url, timeout=10):
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
             resp_data = resp.read()
-        return json.loads(req.read().decode("utf-8")), None
+        return json.loads(resp_data.decode("utf-8")), None
     except Exception as e:
         return None, str(e)
 
@@ -107,7 +107,7 @@ def main():
     try:
         with urllib.request.urlopen(f"http://localhost:{METRICS_PORT}/metrics", timeout=10) as resp:
             resp_data = resp.read()
-        body = req.read().decode("utf-8")
+        body = resp_data.decode("utf-8")
         check("lfm3_npu_up 1" in body, "NPU up metric present")
         check("lfm3_cpu_up" in body, "CPU up metric present")
         check("lfm3_npu_lfm3_model_available 1" in body, "NPU model available metric present")
