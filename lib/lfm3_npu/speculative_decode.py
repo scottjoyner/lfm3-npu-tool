@@ -205,7 +205,7 @@ class SpeculativeDecoder:
             tokens=generated_tokens,
             accepted_tokens=total_accepted,
             total_tokens=len(generated_tokens),
-            conversion_rate=total_accepted / max(total_speculated, 1),
+            acceptance_rate=total_accepted / max(total_speculated, 1),
             total_time_ms=total_time * 1000,
             tokens_per_second=len(generated_tokens) / max(total_time, 0.001),
         )
