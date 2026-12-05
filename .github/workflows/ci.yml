@@ -23,7 +23,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install -r requirements.txt || \
-            python3 -m pip install pytest pyyaml psutil streamlit
+            python3 -m pip install pytest pyyaml psutil streamlit numpy
 
       - name: Run unit tests
         run: |
@@ -44,7 +44,12 @@ jobs:
       - name: Install linting tools
         run: |
           python3 -m pip install --upgrade pip
-          python3 -m pip install flake8 pyflakes shellcheck
+          python3 -m pip install flake8 pyflakes
+if ! command -v shellcheck >/dev/null 2>&1; then
+  sudo apt-get update
+  sudo apt-get install -y shellcheck
+fi
+shellcheck --version
 
       - name: Lint Python files
         run: |
@@ -123,7 +128,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install -r requirements.txt || \
-            python3 -m pip install pytest pyyaml psutil streamlit
+            python3 -m pip install pytest pyyaml psutil streamlit numpy
 
       - name: Run CI test suite (CPU-only)
         run: |
@@ -147,7 +152,7 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install -r requirements.txt || \
-            python3 -m pip install pytest pyyaml psutil streamlit
+            python3 -m pip install pytest pyyaml psutil streamlit numpy
 
       - name: Run CI test suite
         run: |
